@@ -198,8 +198,11 @@ def run(clean: bool = False, start_index: int = 1, end_index: int | None = None,
             except DOWNLOAD_ERRORS as error:
                 result["status"] = "FAILED"
                 result["error"] = str(error)
+                results.append(result)
+                manifest = write_manifest(results, input_folder)
                 print(f"[{index}/{len(documents)}] FAILED {number} v{version}: {error}")
-                storage_full = is_storage_full(error)
+                print(f"Stopping workflow: download failed at row {index}. No packaging or upload. Manifest: {manifest}")
+                return 1
         if in_range and not storage_full:
             try:
                 fetch_annotation_and_audit(api_root, api_version, session_id, document, input_folder, result, audit_cache)
