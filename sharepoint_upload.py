@@ -131,6 +131,10 @@ def app_token() -> str:
     return response.json()["access_token"]
 
 
+class GraphConflict(RuntimeError):
+    pass
+
+
 class Graph:
     def __init__(self, token: str) -> None:
         self.headers = {"Authorization": f"Bearer {token}"}
@@ -139,6 +143,8 @@ class Graph:
         if not url.startswith("https://"):
             url = GRAPH_ROOT + url
         response = HTTP.request(method, url, headers={**self.headers, **kwargs.pop("headers", {})}, timeout=300, **kwargs)
+        if response.status_code == 409:
+            raise GraphConflict(f"Graph {method} {url} conflict: {response.text}")
         if not response.ok:
             raise RuntimeError(f"Graph {method} {url} failed ({response.status_code}): {response.text}")
         return response.json() if response.content else {}
@@ -156,15 +162,34 @@ class Graph:
 
     def create_folder(self, drive_id: str, parent_id: str, name: str) -> str:
         body = {"name": name, "folder": {}, "@microsoft.graph.conflictBehavior": "fail"}
-        return self.call("POST", f"/drives/{drive_id}/items/{parent_id}/children", json=body)["id"]
+        try:
+            return self.call("POST", f"/drives/{drive_id}/items/{parent_id}/children", json=body)["id"]
+        except GraphConflict:
+            existing = self.call("GET", f"/drives/{drive_id}/items/{parent_id}:/{quote(name)}")
+            if "folder" not in existing:
+                raise RuntimeError(f"SharePoint already has a file named {name}; expected a folder") from None
+            return existing["id"]
 
     def upload_file(self, drive_id: str, parent_id: str, file: Path) -> dict[str, Any]:
         target = f"/drives/{drive_id}/items/{parent_id}:/{quote(file.name)}:"
         size = file.stat().st_size
+        try:
+            return self._upload(target, file, size)
+        except GraphConflict:
+            existing = self.call("GET", target)
+            if existing.get("size") == size or (file.suffix.lower() in OFFICE_SUFFIXES and existing.get("size")):
+                existing["already_existed"] = True
+                return existing
+            # Same request re-run: the stale copy (e.g. a regenerated audit trail) is replaced.
+            item = self._upload(target, file, size, conflict="replace")
+            item["replaced"] = True
+            return item
+
+    def _upload(self, target: str, file: Path, size: int, conflict: str = "fail") -> dict[str, Any]:
         if size <= SIMPLE_UPLOAD_LIMIT:
-            item = self.call("PUT", f"{target}/content?@microsoft.graph.conflictBehavior=fail", data=file.read_bytes())
+            item = self.call("PUT", f"{target}/content?@microsoft.graph.conflictBehavior={conflict}", data=file.read_bytes())
         else:
-            body = {"item": {"@microsoft.graph.conflictBehavior": "fail"}}
+            body = {"item": {"@microsoft.graph.conflictBehavior": conflict}}
             session_url = self.call("POST", f"{target}/createUploadSession", json=body)["uploadUrl"]
             with file.open("rb") as handle:
                 start = 0
@@ -201,9 +226,10 @@ def upload_with_graph(source: Path, auth: str, use_proxy: bool = True) -> str:
         if path.is_dir():
             folder_ids[path] = graph.create_folder(drive_id, parent, path.name)
         else:
-            graph.upload_file(drive_id, parent, path)
+            item = graph.upload_file(drive_id, parent, path)
             count += 1
-            print(f"Uploaded {path.relative_to(source.parent)}")
+            status = "Already uploaded" if item.get("already_existed") else "Replaced changed file" if item.get("replaced") else "Uploaded"
+            print(f"{status} {path.relative_to(source.parent)}")
     print(f"Verified {count} file(s) uploaded through Microsoft Graph.")
     return graph.call("GET", f"/drives/{drive_id}/items/{folder_ids[source]}").get("webUrl", "")
 

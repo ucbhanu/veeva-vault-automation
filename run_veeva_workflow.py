@@ -28,8 +28,10 @@ def project_path(value: str) -> Path:
 
 
 def require_project_path(path: Path, label: str) -> None:
-    if path == ROOT or ROOT not in path.parents:
-        raise ValueError(f"Refusing to use {label} outside the project directory: {path}")
+    data_root = os.environ.get("VEEVA_DATA_ROOT", "").strip()
+    roots = [ROOT] + ([Path(data_root).resolve()] if data_root else [])
+    if not any(root in path.parents for root in roots):
+        raise ValueError(f"Refusing to use {label} outside the project directory or VEEVA_DATA_ROOT: {path}")
 
 
 def clean_folder(path: Path) -> None:
@@ -115,6 +117,12 @@ def nonempty(path: Path) -> bool:
     return path.is_file() and path.stat().st_size > 0
 
 
+def show_progress(done: int, total: int, label: str = "") -> None:
+    width = 30
+    filled = width * done // total
+    print(f"\rDownloading [{'#' * filled}{'-' * (width - filled)}] {done}/{total} {done * 100 // total:3d}% {label:<32.32}", end="", flush=True)
+
+
 def is_storage_full(error: Exception) -> bool:
     return isinstance(error, OSError) and error.errno == errno.ENOSPC
 
@@ -179,11 +187,14 @@ def run(clean: bool = False, start_index: int = 1, end_index: int | None = None,
     results = []
     audit_cache: dict[str, Any] = {}
     storage_full = False
+    batch_size = end_index - start_index + 1
     for index, document in enumerate(documents, start=1):
         number = str(document["document_number__v"])
         version = f"{document['major_version_number__v']}.{document['minor_version_number__v']}"
         key = f"{document['id']}|{version}"
         in_range = start_index <= index <= end_index
+        if in_range:
+            show_progress(index - start_index, batch_size, f"{number} v{version}")
         result = {"document_number": number, "document_name": str(document.get("name__v") or ""), "filename__v": str(document.get("filename__v") or ""), "version": version, "document_id": str(document["id"]), "status": "NOT_ATTEMPTED", "downloaded_file": "", "error": "", "annotation_status": "NOT_ATTEMPTED", "annotation_file": "", "audit_status": "NOT_ATTEMPTED", "audit_file": ""}
         if not in_range:
             result.update({field: value for field, value in previous.get(key, {}).items() if field in result and value})
@@ -200,22 +211,24 @@ def run(clean: bool = False, start_index: int = 1, end_index: int | None = None,
                 result["error"] = str(error)
                 results.append(result)
                 manifest = write_manifest(results, input_folder)
-                print(f"[{index}/{len(documents)}] FAILED {number} v{version}: {error}")
+                print(f"\n[{index}/{len(documents)}] FAILED {number} v{version}: {error}")
                 print(f"Stopping workflow: download failed at row {index}. No packaging or upload. Manifest: {manifest}")
                 return 1
         if in_range and not storage_full:
             try:
                 fetch_annotation_and_audit(api_root, api_version, session_id, document, input_folder, result, audit_cache)
             except OSError as error:
-                print(f"[{index}/{len(documents)}] FAILED annotation/audit {number} v{version}: {error}")
+                print(f"\n[{index}/{len(documents)}] FAILED annotation/audit {number} v{version}: {error}")
                 storage_full = True
             if result["annotation_status"].startswith("FAILED") or result["audit_status"].startswith("FAILED"):
-                print(f"[{index}/{len(documents)}] {number} v{version}: annotation={result['annotation_status']}; audit={result['audit_status']}")
+                print(f"\n[{index}/{len(documents)}] {number} v{version}: annotation={result['annotation_status']}; audit={result['audit_status']}")
         results.append(result)
+        if in_range:
+            show_progress(index - start_index + 1, batch_size, f"{number} v{version}")
         if (in_range and index % 25 == 0) or index == end_index or storage_full:
             manifest = write_manifest(results, input_folder)
             completed = sum(row["status"] == "DOWNLOADED" for row in results)
-            print(f"Checkpoint {index}/{len(documents)}: {completed} downloaded; manifest: {manifest}")
+            print(f"\nCheckpoint {index}/{len(documents)}: {completed} downloaded; manifest: {manifest}")
         if storage_full:
             print("Stopping this batch after local storage reported no space.")
             break
