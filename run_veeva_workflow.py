@@ -77,6 +77,38 @@ def read_version_list(path: Path) -> list[dict[str, Any]]:
     return documents
 
 
+def expand_to_all_versions(api_root: str, api_version: str, session_id: str, documents: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Add every earlier Vault version (minor and major) of each listed document, up to the highest listed version."""
+    listed: dict[str, list[dict[str, Any]]] = {}
+    for document in documents:
+        document_id = str(document["id"]).strip()
+        if not document_id.isdigit():
+            raise ValueError(f"Document ID must be numeric: {document_id!r}")
+        listed.setdefault(document_id, []).append(document)
+    headers = {"Content-Type": "application/x-www-form-urlencoded", "Accept": "application/json", "Authorization": session_id}
+    found: dict[str, list[dict[str, Any]]] = {}
+    ids = list(listed)
+    for start in range(0, len(ids), 200):
+        query = "SELECT id, name__v, filename__v, document_number__v, major_version_number__v, minor_version_number__v FROM allversions documents WHERE id CONTAINS (" + ", ".join(ids[start:start + 200]) + ")"
+        first = downloader.api_request(downloader.HTTP.post(f"{api_root}/{api_version}/query", data={"q": query}, headers=headers, timeout=120), "Version query")
+        for record in downloader.fetch_all_pages(first, api_root, headers, "Version query page"):
+            found.setdefault(str(record["id"]), []).append(record)
+
+    def version_key(document: dict[str, Any]) -> tuple[int, int]:
+        return int(document["major_version_number__v"]), int(document["minor_version_number__v"])
+
+    expanded = []
+    for document_id, rows in listed.items():
+        limit = max(version_key(row) for row in rows)
+        versions = {version_key(row): row for row in rows}
+        for record in found.get(document_id, []):
+            key = version_key(record)
+            if key <= limit and key not in versions:
+                versions[key] = {"id": document_id, "document_number__v": str(record.get("document_number__v") or rows[0]["document_number__v"]).strip(), "major_version_number__v": key[0], "minor_version_number__v": key[1], "name__v": f"{record.get('name__v') or ''} (v{key[0]}.{key[1]})", "filename__v": record.get("filename__v") or ""}
+        expanded.extend(versions[key] for key in sorted(versions))
+    return expanded
+
+
 def read_previous_manifest(path: Path) -> dict[str, dict[str, str]]:
     if not path.is_file():
         return {}
@@ -168,21 +200,23 @@ def run(clean: bool = False, start_index: int = 1, end_index: int | None = None,
         raise ValueError("VEEVA_REQUEST_ID must be a non-empty folder-safe name")
 
     documents = read_version_list(workbook_path)
+    auth_url = downloader.required_config("AUTH_URL")
+    api_version = os.environ.get("VEEVA_API_VERSION", "v26.2").strip()
+    session_id, api_root = downloader.authenticate(auth_url, downloader.required_config("VEEVA_USERNAME"), downloader.required_config("VEEVA_PASSWORD"))
+    downloader.get_metadata(api_root, api_version, session_id)
+    listed_count = len(documents)
+    documents = expand_to_all_versions(api_root, api_version, session_id, documents)
     end_index = len(documents) if end_index is None else min(end_index, len(documents))
     if start_index < 1 or end_index < start_index:
         raise ValueError("Invalid version index range")
     print(f"Version list: {workbook_path}")
-    print(f"Prepared {len(documents)} versions; processing rows {start_index}-{end_index}.")
+    print(f"Prepared {len(documents)} versions ({listed_count} listed plus earlier versions); processing rows {start_index}-{end_index}.")
     if clean:
         clean_folder(input_folder)
         clean_folder(output_root)
         print("Cleaned project input/output folders.")
 
     previous = read_previous_manifest(input_folder / "veeva_download_manifest.csv")
-    auth_url = downloader.required_config("AUTH_URL")
-    api_version = os.environ.get("VEEVA_API_VERSION", "v26.2").strip()
-    session_id, api_root = downloader.authenticate(auth_url, downloader.required_config("VEEVA_USERNAME"), downloader.required_config("VEEVA_PASSWORD"))
-    downloader.get_metadata(api_root, api_version, session_id)
 
     results = []
     audit_cache: dict[str, Any] = {}
@@ -207,13 +241,19 @@ def run(clean: bool = False, start_index: int = 1, end_index: int | None = None,
                 result["status"] = "DOWNLOADED"
                 result["downloaded_file"] = str(destination)
             except DOWNLOAD_ERRORS as error:
-                result["status"] = "FAILED"
-                result["error"] = str(error)
-                results.append(result)
-                manifest = write_manifest(results, input_folder)
-                print(f"\n[{index}/{len(documents)}] FAILED {number} v{version}: {error}")
-                print(f"Stopping workflow: download failed at row {index}. No packaging or upload. Manifest: {manifest}")
-                return 1
+                # Earlier draft versions can exist in Vault without an uploaded file.
+                if "Content file does not exist" in str(error):
+                    result["status"] = "NO_CONTENT"
+                    result["error"] = "Version has no content file in Vault"
+                    print(f"\n[{index}/{len(documents)}] {number} v{version}: no content file in Vault; recorded in manifest")
+                else:
+                    result["status"] = "FAILED"
+                    result["error"] = str(error)
+                    results.append(result)
+                    manifest = write_manifest(results, input_folder)
+                    print(f"\n[{index}/{len(documents)}] FAILED {number} v{version}: {error}")
+                    print(f"Stopping workflow: download failed at row {index}. No packaging or upload. Manifest: {manifest}")
+                    return 1
         if in_range and not storage_full:
             try:
                 fetch_annotation_and_audit(api_root, api_version, session_id, document, input_folder, result, audit_cache)
@@ -252,11 +292,13 @@ def run(clean: bool = False, start_index: int = 1, end_index: int | None = None,
         raise RuntimeError(f"Delivery copy check failed for: {', '.join(mismatched)}")
     print(f"Delivery folder: {delivery}")
     print(f"Delivery check: OK ({len(copied)} files)")
-    print(f"Download failures or not attempted: {len(documents) - downloaded}")
+    no_content = sum(row["status"] == "NO_CONTENT" for row in results)
+    print(f"Versions without content in Vault: {no_content}")
+    print(f"Download failures or not attempted: {len(documents) - downloaded - no_content}")
     destination = sharepoint_upload.deliver(delivery, upload, upload_proxy)
     if destination:
         print(f"SharePoint ({sharepoint_upload.upload_method(upload)}): {destination}")
-    return 0 if downloaded == len(documents) and not storage_full else 1
+    return 0 if downloaded + no_content == len(documents) and not storage_full else 1
 
 
 def main() -> None:
