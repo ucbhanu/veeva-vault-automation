@@ -2,7 +2,7 @@
 
 ## 1. Purpose
 
-This project automates retrieval and packaging of client-listed Veeva document versions. The workflow authenticates through the configured proxy, reads exact document IDs and major/minor versions from the workbook in `reference/`, downloads each version's source file, annotation PDF, and audit trail PDF, organizes them by document number, writes a manifest and exceptions report, and creates a verified delivery folder (no ZIP).
+This project automates retrieval and packaging of client-listed Veeva document versions. The workflow authenticates through the configured proxy, reads document IDs and major/minor versions from the workbook in `reference/`, adds every earlier minor and major version of each listed document from Vault, downloads each version's source file, annotation PDF, and audit trail PDF, organizes them by document number, writes a manifest and exceptions report, and creates a verified delivery folder (no ZIP).
 
 ```text
 Client version-list workbook
@@ -39,8 +39,10 @@ The wrapper performs steps 2–6 through the Vault API from the version list, th
 ### Included
 
 - Authenticate to the configured Vault through the configured proxy.
-- Read exact document IDs and major/minor versions from the configured client workbook and download source files into document-number folders.
-- Export each listed version's annotations as `<Document Number>_v<Version>_Annotation.pdf`.
+- Read document IDs and major/minor versions from the configured client workbook and download source files into document-number folders.
+- Include all earlier versions: the client report usually lists only the latest version (for example `1.0`), so each listed document is expanded to every Vault version up to and including the listed one (for example `0.1`, `0.2`, `1.0`).
+- Record versions that exist in Vault without a content file (typically early drafts) as `NO_CONTENT` and continue; their audit trail is still exported.
+- Export each version's annotations as `<Document Number>_v<Version>_Annotation.pdf`, saved exactly as Vault returns it (see [Annotation PDFs and comments](#annotation-pdfs-and-comments)).
 - Export each listed version's audit trail as `<Document Number>_v<Version>_audit_trail.pdf` (the document history is fetched once and filtered to that version's events).
 - Write a manifest of source, annotation, and audit-trail results per version.
 - Resume interrupted downloads by reusing completed nonempty files and checkpointing the manifest.
@@ -58,7 +60,8 @@ The wrapper performs steps 2–6 through the Vault API from the version list, th
 
 - Automatic creation of Veeva reports.
 - PDF page splitting, OCR, or interpretation of document content.
-- Validation that a downloaded annotation PDF actually contains annotations (Vault returns the viewable rendition with any annotations applied).
+- Validation that a downloaded annotation PDF actually contains annotations (Vault returns the viewable rendition with any annotations embedded as PDF comments).
+- Annotations on the source file itself: Vault stores annotations on its PDF rendition, so the source download (Word, PowerPoint, ...) never contains them.
 - Checksum manifest generation.
 - Uploading to a Teams chat (files go to the channel's SharePoint folder).
 - Processing files that do not contain an identifiable document number unless manually renamed before execution.
@@ -92,7 +95,7 @@ Python 3.10.x
 
 ### Python dependencies
 
-The API downloader requires `requests`; audit trail PDFs are generated with `fpdf2` (using the Windows Arial font when available). The workbook-driven workflow also requires `openpyxl`. The SharePoint Graph upload requires `msal[broker]` (Microsoft sign-in through the Windows account broker). Install all with `python -m pip install -r requirements.txt` (through the proxy, see section 11.0).
+The API downloader requires `requests`; audit trail PDFs are generated with `fpdf2` (using the Windows Arial font when available). The workbook-driven workflow also requires `openpyxl`. The SharePoint Graph upload requires `msal[broker]` (Microsoft sign-in through the Windows account broker). The optional comment-margin conversion (`veeva_download.py --pdf`) uses `pypdf`, which must be installed because the downloader imports it. Install all with `python -m pip install -r requirements.txt` (through the proxy, see section 11.0).
 
 ---
 
@@ -118,7 +121,7 @@ veeva-vault-automation\
 | File | Purpose |
 |---|---|
 | `zip_creator.py` | Organizes files into the delivery folder (the name is historical; it no longer creates a ZIP). |
-| `veeva_download.py` | Authenticates, downloads source versions, annotation PDFs, and audit trails. |
+| `veeva_download.py` | Authenticates, downloads source versions, annotation PDFs, and audit trails; also a standalone download-with-comments command (section 11.4). |
 | `run_veeva_workflow.py` | Runs workbook-driven download, organization into the delivery folder, copy verification, and the SharePoint upload. |
 | `reference/` | Client-supplied workbook listing the exact documents and versions to download. |
 | `requirements.txt` | Python dependencies for the downloader, workbook workflow, and SharePoint upload. |
@@ -221,6 +224,19 @@ The name-search mode remains available through `veeva_download.py`, but the clie
 
 The downloader uses Vault API `v26.2` and sends requests through `VEEVA_PROXY` when configured. At startup it prints `Using proxy from VEEVA_PROXY: <host>:<port>` (credentials are never printed).
 
+Official Veeva documentation (Vault API 26.2) for every call used:
+
+| Step | Endpoint | Official reference |
+|---|---|---|
+| Authenticate | `POST /api/{version}/auth` | [User Name and Password](https://general.veevavault.dev/vault-api/api-reference/26.2/authentication/user-name-and-password/) |
+| Validate metadata | `GET /api/{version}/metadata/vobjects/{object_name}` | [Retrieve Object Metadata](https://general.veevavault.dev/vault-api/api-reference/26.2/vault-objects/retrieve-object-metadata/) |
+| Query versions (VQL) | `POST /api/{version}/query` | [Submitting a Query](https://general.veevavault.dev/vault-api/api-reference/26.2/vault-query-language-vql/submitting-a-query/) |
+| Download source | `GET /api/{version}/objects/documents/{doc_id}/versions/{major}/{minor}/file` | [Download Document Version File](https://general.veevavault.dev/vault-api/api-reference/26.2/documents/retrieve-documents/download-document-version-file/) |
+| Export annotations | `GET /api/{version}/objects/documents/{doc_id}/versions/{major}/{minor}/annotations/file` | [Export Document Version Annotations to PDF](https://general.veevavault.dev/vault-api/api-reference/26.2/documents/document-annotations/export-document-version-annotations-to-pdf/) |
+| Audit trail | `GET /api/{version}/objects/documents/{doc_id}/audittrail` | [Retrieve Complete Audit History for a Single Document](https://general.veevavault.dev/vault-api/api-reference/26.2/logs/audit-history/retrieve-complete-audit-history-for-a-single-document/) |
+
+Related references: [Vault API 26.2 reference](https://general.veevavault.dev/vault-api/api-reference/26.2/), [Retrieve Document Versions](https://general.veevavault.dev/vault-api/api-reference/26.2/documents/retrieve-documents/retrieve-document-versions/), [Document Annotations](https://general.veevavault.dev/vault-api/api-reference/26.2/documents/document-annotations/), [Read Annotations by Document Version and Type](https://general.veevavault.dev/vault-api/api-reference/26.2/documents/document-annotations/read-annotations-by-document-version-and-type/), [Download Daily API Usage](https://general.veevavault.dev/vault-api/api-reference/26.2/logs/download-daily-api-usage/).
+
 #### 1. Authenticate
 
 ```http
@@ -270,6 +286,17 @@ The downloader records these fields:
 
 Vault can return `responseStatus=WARNING` with valid data, for example when a duplicate query is detected. The downloader accepts both `SUCCESS` and `WARNING` when data is present.
 
+The workbook workflow uses the same `allversions` query to add earlier versions of each listed document (document IDs are validated as numeric and sent in batches of 200):
+
+```sql
+SELECT id, name__v, filename__v, document_number__v,
+       major_version_number__v, minor_version_number__v
+FROM allversions documents
+WHERE id CONTAINS (56768, 124430, ...)
+```
+
+Every returned version up to and including the highest listed version is processed, oldest first.
+
 #### 4. Download a specific version
 
 ```http
@@ -283,7 +310,7 @@ Binary content is written to:
 input/<document_number>/Source/<document_number>_v<major>.<minor>_<filename>
 ```
 
-JSON responses from this endpoint are treated as Vault errors and recorded in `veeva_download_manifest.csv`. Common causes include missing content files and insufficient `Download Source` permission for the document lifecycle/status.
+JSON responses from this endpoint are treated as Vault errors and recorded in `veeva_download_manifest.csv`. `INVALID_DATA: Content file does not exist` (a version without an uploaded file, usually an early draft) is recorded as `NO_CONTENT` and the run continues; any other error (for example, insufficient `Download Source` permission for the lifecycle/status) stops the workflow before packaging and upload.
 
 #### 5. Export version annotations
 
@@ -298,7 +325,18 @@ The PDF is written to:
 input/<document_number>/Annotations/<document_number>_v<major>.<minor>_Annotation.pdf
 ```
 
-A version without a viewable rendition returns `INVALID_DATA: Cannot find rendition [viewable_rendition__v]`; this is recorded in the manifest and exceptions report.
+A version without a viewable rendition returns `INVALID_DATA: Cannot find rendition [viewable_rendition__v]`; this is recorded in the manifest and exceptions report. For `NO_CONTENT` versions the export is skipped and the annotation status is `NO_CONTENT`.
+
+#### Annotation PDFs and comments
+
+The annotation PDF is saved exactly as Vault returns it. It is the version's viewable rendition with every Vault annotation embedded as a standard PDF comment (author, text, replies, highlight/line/box markup):
+
+| Viewer | What is shown |
+|---|---|
+| Adobe Acrobat / Reader | All comments, authors, and replies in the **Comments** panel; boxes and lines on the page. |
+| Edge, Chrome, SharePoint preview | Boxes and some lines only; highlights and comment text are not displayed. |
+
+Vault's viewer shows comments in a right-hand margin, but that layout is drawn on screen only; the API has no export with comments printed on the page. If a reviewer needs the comments visible in any viewer, convert a file with the optional `--pdf` command (section 11.4).
 
 #### 6. Export document audit trail
 
@@ -470,7 +508,7 @@ Run these steps in **PowerShell** from the project folder. The downloader reads 
    python run_veeva_workflow.py --clean --start-index 1 --end-index 10
    ```
 
-   Expected: `Authenticated`, `Metadata OK`, per-row `FAILED` lines only for Vault content/permission errors, `Delivery check: OK`, and a `SharePoint (graph): <url>` line. The first Graph upload opens a Microsoft sign-in window; later runs reuse the cached sign-in. The exit code is `1` whenever fewer than all workbook rows are downloaded, so a partial batch returns `1` even when it worked.
+   Expected: `Authenticated`, `Metadata OK`, `Prepared N versions (M listed plus earlier versions)`, `no content file in Vault` lines only for versions without a file, `Delivery check: OK`, and a `SharePoint (graph): <url>` line. The first Graph upload opens a Microsoft sign-in window; later runs reuse the cached sign-in. The row indexes count the expanded version list. The exit code is `0` when every version is either downloaded or `NO_CONTENT`; a partial batch returns `1` even when it worked.
 
 5. Run the full list (in one go or in batches, see 11.1), then review `input/veeva_download_manifest.csv`, `output/<request-id>/collection_tracker.csv`, and `output/<request-id>/exceptions_report.csv`.
 
@@ -480,7 +518,7 @@ Common download failures recorded in the manifest:
 
 | Vault message | Meaning |
 |---|---|
-| `INVALID_DATA: Content file does not exist` | The version has no source file in Vault. |
+| `INVALID_DATA: Content file does not exist` | The version has no source file in Vault. Recorded as `NO_CONTENT`; the run continues. |
 | `INSUFFICIENT_ACCESS: Not authorized for permission [Download Source]` | The account lacks Download Source permission for that lifecycle/status (for example, Expired). |
 | `INVALID_DATA: Cannot find rendition [viewable_rendition__v]` | No viewable rendition exists, so annotations cannot be exported for that version. |
 | `INVALID_DOCUMENT` | The document ID is not visible to the account or no longer exists. |
@@ -543,6 +581,29 @@ python zip_creator.py `
 The organizer copies files into `output\\<request-id>`, writes `collection_tracker.csv` and `exceptions_report.csv`, and copies the download manifest. It does not create a ZIP and does not delete or modify the source files. Use a new request ID for each run (or `--clean`) so an earlier delivery is not mixed with a rerun.
 
 Review the tracker and exceptions report and the document folders before delivery.
+
+### 11.4 Download any document with comments
+
+`veeva_download.py` can download Vault's annotated PDF for any document, independent of the workbook:
+
+```powershell
+# by document number or Vault document ID; several at once; all versions by default
+python veeva_download.py --with-comments PP-AFN-BASE-US-0043 124430
+
+# one version or only the latest, into a chosen folder
+python veeva_download.py --with-comments PP-DRS-ACT-US-0053 --version 0.1 --out C:\VeevaData\review
+python veeva_download.py --with-comments PP-DRS-ACT-US-0053 --version latest
+```
+
+Files are saved unchanged as `<out>\<document number>\Annotations\<document number>_v<version>_Annotation.pdf` (default `<VEEVA_OUTPUT_FOLDER>\with_comments`; `--clean` on the workflow removes that default folder). Versions without a file or rendition are skipped with a message. The reference must be a document number or a numeric ID; anything else is rejected before a query is sent.
+
+Optional: print the embedded comments of a Vault annotation PDF beside each page (numbered markers, comment column with author and indented replies, red underline for highlighted text), so they are readable in any viewer:
+
+```powershell
+python veeva_download.py --pdf "C:\path\PP-DRS-ACT-US-0053_v0.1_Annotation.pdf" --out C:\VeevaData\review
+```
+
+The result is written as `<name>_with_comments.pdf`; the original page content is not changed and the PDF comments are kept. The workflow never applies this conversion. From Python, use `veeva_download.download_with_comments("PP-DRS-ACT-US-0053", version="0.1")` or `veeva_download.add_comments_to_pdf(Path("export.pdf"))`.
 
 ### Upload to Teams-connected SharePoint
 
@@ -680,14 +741,14 @@ Columns:
 
 Open it in Excel to review the collection result.
 
-`veeva_download_manifest.csv` is written to the input folder and copied into the delivery folder. It has one row per version with `status` (`DOWNLOADED`, `FAILED`, or `NOT_ATTEMPTED`), `error`, `annotation_status`, and `audit_status`, plus the Vault document ID and local file paths.
+`veeva_download_manifest.csv` is written to the input folder and copied into the delivery folder. It has one row per version with `status` (`DOWNLOADED`, `NO_CONTENT`, `FAILED`, or `NOT_ATTEMPTED`), `error`, `annotation_status`, and `audit_status`, plus the Vault document ID and local file paths. `document_name` for versions added from Vault ends with `(v<version>)`, matching the client report.
 
 ### 13.3 `exceptions_report.csv`
 
 This file lists everything that needs review:
 
 - Files that could not be matched to a document number (`Document number not found in filename`).
-- Source files, annotations, or audit trails that were not downloaded, with the Vault reason (for example, `Content file does not exist`).
+- Source files, annotations, or audit trails that were not downloaded, with the Vault reason (for example, `Version has no content file in Vault` / `NO_CONTENT`).
 
 Example reason:
 
@@ -834,6 +895,10 @@ Conditional access blocked the sign-in method. Keep `SHAREPOINT_LOGIN=broker` (d
 ### Error: `Set SHAREPOINT_UPLOAD_METHOD in .env`
 
 The setting is missing or misspelled. Use `graph`, `sync`, or `none`.
+
+### Comments missing in an annotation PDF
+
+The comments are embedded as PDF comments; browsers and the SharePoint preview do not display them. Open the file in Adobe Acrobat/Reader and use the **Comments** panel, or convert it with `python veeva_download.py --pdf <file>` (section 11.4). See [Annotation PDFs and comments](#annotation-pdfs-and-comments).
 
 ---
 
