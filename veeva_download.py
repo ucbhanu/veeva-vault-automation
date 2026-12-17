@@ -1,6 +1,7 @@
 """Download matching Veeva source versions, annotations, and audit trails, and create an input manifest."""
 from __future__ import annotations
 
+import argparse
 import csv
 import io
 import math
@@ -540,6 +541,80 @@ def download_audit_trail(api_root: str, api_version: str, session_id: str, docum
     return destination
 
 
+def connect() -> tuple[str, str, str]:
+    load_env_file(Path(__file__).with_name(".env"))
+    configure_proxy()
+    api_version = os.environ.get("VEEVA_API_VERSION", "v26.2").strip()
+    session_id, api_root = authenticate(required_config("AUTH_URL"), required_config("VEEVA_USERNAME"), required_config("VEEVA_PASSWORD"))
+    return api_root, api_version, session_id
+
+
+def find_document_versions(api_root: str, api_version: str, session_id: str, reference: str, version: str = "all") -> list[dict[str, Any]]:
+    """reference = document number (e.g. PP-DRS-ACT-US-0053) or numeric document ID; version = '0.1', 'latest' or 'all'."""
+    reference = reference.strip()
+    if reference.isdigit():
+        condition = f"id = {reference}"
+    elif re.fullmatch(r"[A-Za-z0-9_.\-]+", reference):
+        condition = f"document_number__v = '{reference}'"
+    else:
+        raise ValueError(f"Not a document number or ID: {reference!r}")
+    query = f"SELECT id, name__v, filename__v, document_number__v, major_version_number__v, minor_version_number__v FROM allversions documents WHERE {condition}"
+    headers = {"Content-Type": "application/x-www-form-urlencoded", "Accept": "application/json", "Authorization": session_id}
+    first = api_request(HTTP.post(f"{api_root}/{api_version}/query", data={"q": query}, headers=headers, timeout=60), "Document version query")
+    records = sorted(fetch_all_pages(first, api_root, headers, "Document version query page"), key=lambda row: (int(row["major_version_number__v"]), int(row["minor_version_number__v"])))
+    if version == "latest":
+        records = records[-1:]
+    elif version != "all":
+        records = [row for row in records if f"{row['major_version_number__v']}.{row['minor_version_number__v']}" == version]
+    if not records:
+        raise ValueError(f"No version '{version}' found in Vault for {reference}")
+    return records
+
+
+def download_with_comments(reference: str, version: str = "all", output_folder: Path | None = None, connection: tuple[str, str, str] | None = None) -> list[Path]:
+    """Download any document's version(s) as PDF with the Vault comments drawn beside each page."""
+    api_root, api_version, session_id = connection or connect()
+    if output_folder is None:
+        configured = Path(os.environ.get("VEEVA_OUTPUT_FOLDER", "output"))
+        output_folder = (configured if configured.is_absolute() else Path(__file__).parent / configured) / "with_comments"
+    saved = []
+    for document in find_document_versions(api_root, api_version, session_id, reference, version):
+        label = f"{document['document_number__v']} v{document['major_version_number__v']}.{document['minor_version_number__v']}"
+        try:
+            saved.append(download_annotations(api_root, api_version, session_id, document, output_folder))
+            print(f"Saved {label}: {saved[-1]}")
+        except (requests.RequestException, RuntimeError, ValueError, OSError) as error:
+            print(f"Skipped {label}: {error}")
+    return saved
+
+
+def add_comments_to_pdf(source: Path, destination: Path | None = None) -> Path:
+    """Offline variant for a PDF already exported from Vault with annotations (no note titles available)."""
+    destination = destination or source.with_name(f"{source.stem}_with_comments.pdf")
+    write_file(destination, make_annotations_visible(source.read_bytes(), source.stem))
+    return destination
+
+
+def comments_cli(arguments: list[str]) -> None:
+    parser = argparse.ArgumentParser(prog="veeva_download.py", description="Download Vault documents as PDF with comments beside each page.")
+    target = parser.add_mutually_exclusive_group(required=True)
+    target.add_argument("--with-comments", nargs="+", metavar="DOCUMENT", help="Document numbers or IDs to download from Vault")
+    target.add_argument("--pdf", nargs="+", type=Path, metavar="FILE", help="Local Vault annotation PDFs to convert")
+    parser.add_argument("--version", default="all", help="'all' (default), 'latest', or a version like 0.1")
+    parser.add_argument("--out", type=Path, help="Output folder (default: <VEEVA_OUTPUT_FOLDER>/with_comments)")
+    args = parser.parse_args(arguments)
+    if args.pdf:
+        for source in args.pdf:
+            print(f"Saved {add_comments_to_pdf(source, args.out / f'{source.stem}_with_comments.pdf' if args.out else None)}")
+        return
+    connection = connect()
+    for reference in args.with_comments:
+        try:
+            download_with_comments(reference, args.version, args.out, connection)
+        except (requests.RequestException, RuntimeError, ValueError) as error:
+            print(f"Skipped {reference}: {error}")
+
+
 def write_download_manifest(rows: list[dict[str, str]], input_folder: Path) -> None:
     input_folder.mkdir(parents=True, exist_ok=True)
     with (input_folder / "veeva_download_manifest.csv").open("w", newline="", encoding="utf-8-sig") as file:
@@ -550,6 +625,9 @@ def write_download_manifest(rows: list[dict[str, str]], input_folder: Path) -> N
 
 
 def main() -> None:
+    if any(argument in ("--with-comments", "--pdf") for argument in sys.argv[1:]):
+        comments_cli(sys.argv[1:])
+        return
     load_env_file(Path(__file__).with_name(".env"))
     configure_proxy()
     auth_url = required_config("AUTH_URL")
