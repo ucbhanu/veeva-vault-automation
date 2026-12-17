@@ -161,7 +161,9 @@ def is_storage_full(error: Exception) -> bool:
 
 def fetch_annotation_and_audit(api_root: str, api_version: str, session_id: str, document: dict[str, Any], input_folder: Path, result: dict[str, str], audit_cache: dict[str, Any]) -> None:
     annotation = downloader.annotation_path(input_folder, document)
-    if nonempty(annotation):
+    if result["status"] == "NO_CONTENT":
+        result["annotation_status"] = "NO_CONTENT"
+    elif nonempty(annotation):
         result["annotation_status"], result["annotation_file"] = "DOWNLOADED", str(annotation)
     else:
         try:
