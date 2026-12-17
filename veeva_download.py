@@ -217,19 +217,8 @@ def download_annotations(api_root: str, api_version: str, session_id: str, docum
     if "application/json" in response.headers.get("Content-Type", ""):
         payload = response.json()
         raise RuntimeError(f"Annotation export failed for {document['id']} v{major}.{minor}: {payload.get('errors', payload)}")
-    title = f"{document.get('document_number__v', document['id'])} v{major}.{minor}"
-    try:
-        titles = fetch_annotation_titles(api_root, api_version, session_id, document)
-    except (requests.RequestException, RuntimeError, ValueError) as error:
-        print(f"\nWarning: annotation titles unavailable for {title}: {error}")
-        titles = {}
-    try:
-        content = make_annotations_visible(response.content, title, titles)
-    except (PyPdfError, ValueError, KeyError, TypeError) as error:
-        print(f"\nWarning: kept Vault annotation export unchanged for {title}: {error}")
-        content = response.content
     destination = annotation_path(input_folder, document)
-    write_file(destination, content)
+    write_file(destination, response.content)
     return destination
 
 
@@ -572,7 +561,7 @@ def find_document_versions(api_root: str, api_version: str, session_id: str, ref
 
 
 def download_with_comments(reference: str, version: str = "all", output_folder: Path | None = None, connection: tuple[str, str, str] | None = None) -> list[Path]:
-    """Download any document's version(s) as PDF with the Vault comments drawn beside each page."""
+    """Download any document's version(s) as Vault's annotated PDF export (comments embedded as PDF comments)."""
     api_root, api_version, session_id = connection or connect()
     if output_folder is None:
         configured = Path(os.environ.get("VEEVA_OUTPUT_FOLDER", "output"))
@@ -589,14 +578,14 @@ def download_with_comments(reference: str, version: str = "all", output_folder: 
 
 
 def add_comments_to_pdf(source: Path, destination: Path | None = None) -> Path:
-    """Offline variant for a PDF already exported from Vault with annotations (no note titles available)."""
+    """Optional: print the embedded comments of a Vault annotation export beside each page (no note titles available)."""
     destination = destination or source.with_name(f"{source.stem}_with_comments.pdf")
     write_file(destination, make_annotations_visible(source.read_bytes(), source.stem))
     return destination
 
 
 def comments_cli(arguments: list[str]) -> None:
-    parser = argparse.ArgumentParser(prog="veeva_download.py", description="Download Vault documents as PDF with comments beside each page.")
+    parser = argparse.ArgumentParser(prog="veeva_download.py", description="Download Vault annotated PDFs (--with-comments) or print the comments of a local export beside each page (--pdf).")
     target = parser.add_mutually_exclusive_group(required=True)
     target.add_argument("--with-comments", nargs="+", metavar="DOCUMENT", help="Document numbers or IDs to download from Vault")
     target.add_argument("--pdf", nargs="+", type=Path, metavar="FILE", help="Local Vault annotation PDFs to convert")
