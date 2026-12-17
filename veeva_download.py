@@ -218,7 +218,12 @@ def download_annotations(api_root: str, api_version: str, session_id: str, docum
         raise RuntimeError(f"Annotation export failed for {document['id']} v{major}.{minor}: {payload.get('errors', payload)}")
     title = f"{document.get('document_number__v', document['id'])} v{major}.{minor}"
     try:
-        content = make_annotations_visible(response.content, title)
+        titles = fetch_annotation_titles(api_root, api_version, session_id, document)
+    except (requests.RequestException, RuntimeError, ValueError) as error:
+        print(f"\nWarning: annotation titles unavailable for {title}: {error}")
+        titles = {}
+    try:
+        content = make_annotations_visible(response.content, title, titles)
     except (PyPdfError, ValueError, KeyError, TypeError) as error:
         print(f"\nWarning: kept Vault annotation export unchanged for {title}: {error}")
         content = response.content
@@ -252,13 +257,11 @@ def appearance_commands(annot: DictionaryObject) -> tuple[str, list[float]] | No
         commands = []
         for start in range(0, len(points) - 7, 8):
             x1, y1, x2, y2, x3, y3, x4, y4 = points[start:start + 8]
-            if kind == "/Highlight":
-                commands.append(f"{x1:.2f} {y1:.2f} m {x2:.2f} {y2:.2f} l {x4:.2f} {y4:.2f} l {x3:.2f} {y3:.2f} l h f")
-            else:
-                bottom, top = (y3 + y4) / 2, (y1 + y2) / 2
-                y = (bottom + top) / 2 if kind == "/StrikeOut" else bottom + 1
-                commands.append(f"1 w {x3:.2f} {y:.2f} m {x4:.2f} {y:.2f} l S")
-        color = pdf_color(annot["/C"] if "/C" in annot else None, kind != "/Highlight", (1, 1, 0) if kind == "/Highlight" else (1, 0, 0))
+            bottom, top = (y3 + y4) / 2, (y1 + y2) / 2
+            y = (bottom + top) / 2 if kind == "/StrikeOut" else bottom + 0.5
+            commands.append(f"1 w {x3:.2f} {y:.2f} m {x4:.2f} {y:.2f} l S")
+        # Vault's viewer marks selected text with a red underline; a filled highlight would cover the content.
+        color = "0.85 0.1 0.1 RG" if kind == "/Highlight" else pdf_color(annot["/C"] if "/C" in annot else None, True, (1, 0, 0))
         return "\n".join([color, *commands]), points + rect
     if kind == "/Line" and "/L" in annot:
         x1, y1, x2, y2 = [float(value) for value in annot["/L"]]
@@ -284,8 +287,7 @@ def add_appearance(writer: PdfWriter, annot: DictionaryObject) -> None:
     # BBox must equal Rect, otherwise viewers scale the drawing into Rect.
     bbox = ArrayObject(FloatObject(round(value, 2)) for value in (min(xs), min(ys), max(xs), max(ys)))
     opacity = FloatObject(float(annot["/CA"]) if "/CA" in annot else 1.0)
-    blend = NameObject("/Multiply" if annot.get("/Subtype") == "/Highlight" else "/Normal")
-    state = DictionaryObject({NameObject("/Type"): NameObject("/ExtGState"), NameObject("/CA"): opacity, NameObject("/ca"): opacity, NameObject("/BM"): blend})
+    state = DictionaryObject({NameObject("/Type"): NameObject("/ExtGState"), NameObject("/CA"): opacity, NameObject("/ca"): opacity})
     stream = DecodedStreamObject()
     stream.set_data(("/GS0 gs\n" + commands).encode("latin-1"))
     stream.update({NameObject("/Type"): NameObject("/XObject"), NameObject("/Subtype"): NameObject("/Form"), NameObject("/BBox"): bbox, NameObject("/Resources"): DictionaryObject({NameObject("/ExtGState"): DictionaryObject({NameObject("/GS0"): state})})})
@@ -302,21 +304,42 @@ def pdf_date(value: Any) -> str:
 
 
 MARGIN_WIDTH = 210.0
+LINE_HEIGHT = 10.0
 
 
 def add_fonts(pdf: FPDF) -> str:
-    if (FONT_FOLDER / "arial.ttf").is_file() and (FONT_FOLDER / "arialbd.ttf").is_file():
+    if all((FONT_FOLDER / name).is_file() for name in ("arial.ttf", "arialbd.ttf", "ariali.ttf")):
         pdf.add_font("Arial", "", str(FONT_FOLDER / "arial.ttf"))
         pdf.add_font("Arial", "B", str(FONT_FOLDER / "arialbd.ttf"))
+        pdf.add_font("Arial", "I", str(FONT_FOLDER / "ariali.ttf"))
         return "Arial"
     return "Helvetica"
 
 
+def normalized(text: Any) -> str:
+    return " ".join(str(text or "").split())
+
+
+def fetch_annotation_titles(api_root: str, api_version: str, session_id: str, document: dict[str, Any]) -> dict[tuple[int, str], list[str]]:
+    """Vault keeps the selected text / note title only in its annotation JSON, not in the exported PDF."""
+    major, minor = document["major_version_number__v"], document["minor_version_number__v"]
+    headers = {"Authorization": session_id, "Accept": "application/json"}
+    url = f"{api_root}/{api_version}/objects/documents/{document['id']}/versions/{major}/{minor}/annotations"
+    first = api_request(HTTP.get(url, params={"limit": 500}, headers=headers, timeout=120), "Annotation read")
+    titles: dict[tuple[int, str], list[str]] = {}
+    for item in fetch_all_pages(first, api_root, headers, "Annotation read page"):
+        title = str(item.get("title__sys") or "").strip()
+        page = (item.get("placemark") or {}).get("page_number__sys")
+        if title and page:
+            titles.setdefault((int(page), normalized(item.get("comment__sys"))), []).append(title)
+    return titles
+
+
 def annotation_summary_pdf(rows: list[list[str]], title: str) -> bytes:
-    pdf, family = report_pdf(f"Annotation Summary - {title}", f"{len(rows)} annotation(s); comment text as exported from Vault")
-    with pdf.table(col_widths=[10, 12, 22, 36, 28, 169], text_align="LEFT", repeat_headings=1) as table:
+    pdf, family = report_pdf(f"Annotation Summary - {title}", f"{len(rows)} annotation(s) on rotated pages; comment text as exported from Vault")
+    with pdf.table(col_widths=[10, 12, 50, 36, 169], text_align="LEFT", repeat_headings=1) as table:
         heading = table.row()
-        for label in ("#", "Page", "Type", "Author", "Date", "Comment"):
+        for label in ("#", "Page", "Title", "Author", "Comment"):
             heading.cell(label)
         for values in rows:
             row = table.row()
@@ -325,67 +348,98 @@ def annotation_summary_pdf(rows: list[list[str]], title: str) -> bytes:
     return bytes(pdf.output())
 
 
-def comment_margin_pdf(width: float, height: float, notes: list[dict[str, Any]]) -> bytes:
-    """One overlay page: numbered markers on the page plus a right-hand comment column, like the Vault viewer."""
-    pdf = FPDF(unit="pt", format=(width + MARGIN_WIDTH, height))
-    family = add_fonts(pdf)
+def draw_comment_column(pdf: FPDF, family: str, left: float, notes: list[dict[str, Any]]) -> float:
+    """Vault viewer layout: 'n. Title' (bold, underlined), comment, [author]; replies indented. Returns the bottom y."""
 
     def safe(text: str) -> str:
         return text if family == "Arial" else text.encode("latin-1", "replace").decode("latin-1")
 
+    def comment_with_author(entry: dict[str, Any], indent: float) -> None:
+        pdf.set_left_margin(left + indent)
+        pdf.set_x(left + indent)
+        if entry["comment"]:
+            pdf.set_font(family, "", 8)
+            pdf.set_text_color(40, 40, 40)
+            pdf.write(LINE_HEIGHT, safe(entry["comment"]) + "   ")
+        pdf.set_font(family, "I", 8)
+        pdf.set_text_color(130, 130, 130)
+        pdf.write(LINE_HEIGHT, safe(f"[{entry['author']}]"))
+        pdf.ln(LINE_HEIGHT)
+
+    cursor = 12.0
+    for note in notes:
+        cursor = max(cursor, note["y"] - 4)
+        pdf.set_left_margin(left)
+        pdf.set_xy(left, cursor)
+        pdf.set_font(family, "", 8)
+        pdf.set_text_color(40, 40, 40)
+        pdf.write(LINE_HEIGHT, f"{note['number']}. ")
+        if note["title"]:
+            pdf.set_font(family, "BU", 8)
+            pdf.write(LINE_HEIGHT, safe(note["title"]))
+            pdf.ln(LINE_HEIGHT)
+            comment_with_author(note, 0)
+        else:
+            comment_with_author(note, pdf.get_x() - left)
+        for reply in note["replies"]:
+            pdf.set_y(pdf.get_y() + 2)
+            comment_with_author(reply, 14)
+        cursor = pdf.get_y() + 8
+    pdf.set_left_margin(0)
+    return cursor
+
+
+def comment_margin_pdf(width: float, height: float, notes: list[dict[str, Any]]) -> tuple[bytes, float]:
+    """Overlay with numbered markers on the page and the comment column on the right; grows taller if comments need room."""
+    left = width + 10
+    scratch = FPDF(unit="pt", format=(width + MARGIN_WIDTH, 100000))
+    family = add_fonts(scratch)
+    scratch.set_auto_page_break(False)
+    scratch.set_margins(0, 0, 10)
+    scratch.add_page()
+    total = max(height, draw_comment_column(scratch, family, left, notes) + 4)
+
+    pdf = FPDF(unit="pt", format=(width + MARGIN_WIDTH, total))
+    add_fonts(pdf)
     pdf.set_auto_page_break(False)
-    pdf.set_margins(0, 0, 0)
+    pdf.set_margins(0, 0, 10)
     pdf.add_page()
-    # Hide any page content that bleeds past the original crop box.
     pdf.set_fill_color(255, 255, 255)
-    pdf.rect(width, 0, MARGIN_WIDTH, height, "F")
+    # Cover page content that bleeds past the crop box, and the added space below the page.
+    pdf.rect(width, 0, MARGIN_WIDTH, total, "F")
+    if total > height:
+        pdf.rect(0, height, width, total - height, "F")
     pdf.set_draw_color(200, 200, 200)
-    pdf.line(width, 0, width, height)
+    pdf.line(width, 0, width, total)
     pdf.set_font(family, "B", 7)
     pdf.set_text_color(220, 0, 0)
     for note in notes:
         pdf.text(min(max(note["x"] + 1, 2), width - 8), min(max(note["y"] - 1, 8), height - 2), str(note["number"]))
-    left, text_width, bottom = width + 10, MARGIN_WIDTH - 20, height - 12
-    cursor = 12.0
-    for position, note in enumerate(notes):
-        cursor = max(cursor, min(note["y"] - 4, bottom))
-        pdf.set_font(family, "", 8)
-        needed = 26 + pdf.multi_cell(text_width, 10, safe(note["comment"] or "(no comment text)"), align="L", dry_run=True, output="HEIGHT")
-        if cursor + needed > bottom:
-            pdf.set_xy(left, min(cursor, bottom - 20))
-            pdf.set_text_color(120, 120, 120)
-            pdf.multi_cell(text_width, 10, f"Comments {note['number']}-{notes[-1]['number']}: see Annotation Summary at the end of this file.")
-            break
-        pdf.set_xy(left, cursor)
-        pdf.set_font(family, "B", 8)
-        pdf.set_text_color(30, 30, 30)
-        pdf.multi_cell(text_width, 10, safe(f"{note['number']}. {note['kind']}"), align="L", new_x="LEFT", new_y="NEXT")
-        pdf.set_font(family, "", 8)
-        pdf.set_text_color(60, 60, 60)
-        pdf.multi_cell(text_width, 10, safe(note["comment"] or "(no comment text)"), align="L", new_x="LEFT", new_y="NEXT")
-        pdf.set_text_color(130, 130, 130)
-        pdf.multi_cell(text_width, 10, safe(f"[{note['author']}]"), align="L", new_x="LEFT", new_y="NEXT")
-        cursor = pdf.get_y() + 6
-    return bytes(pdf.output())
+    draw_comment_column(pdf, family, left, notes)
+    return bytes(pdf.output()), total - height
 
 
 def add_comment_margin(page: Any, notes: list[dict[str, Any]]) -> None:
     box = page.cropbox
     left, bottom, right, top = float(box.left), float(box.bottom), float(box.right), float(box.top)
     placed = [{**note, "x": note["right"] - left, "y": top - note["top"]} for note in notes]
-    overlay = PdfReader(io.BytesIO(comment_margin_pdf(right - left, top - bottom, placed))).pages[0]
-    page.merge_transformed_page(overlay, Transformation().translate(left, bottom))
+    overlay_bytes, extra = comment_margin_pdf(right - left, top - bottom, placed)
+    overlay = PdfReader(io.BytesIO(overlay_bytes)).pages[0]
+    page.merge_transformed_page(overlay, Transformation().translate(left, bottom - extra))
     media = page.mediabox
-    page.mediabox = RectangleObject([min(float(media.left), left), min(float(media.bottom), bottom), max(float(media.right), right + MARGIN_WIDTH), max(float(media.top), top)])
-    page.cropbox = RectangleObject([left, bottom, right + MARGIN_WIDTH, top])
+    page.mediabox = RectangleObject([min(float(media.left), left), min(float(media.bottom), bottom - extra), max(float(media.right), right + MARGIN_WIDTH), max(float(media.top), top)])
+    page.cropbox = RectangleObject([left, bottom - extra, right + MARGIN_WIDTH, top])
 
 
-def make_annotations_visible(content: bytes, title: str) -> bytes:
-    """Vault exports highlights/lines without appearance streams and shows comments only in its viewer; draw both into the PDF."""
+def make_annotations_visible(content: bytes, title: str, titles: dict[tuple[int, str], list[str]] | None = None) -> bytes:
+    """Vault exports highlights/lines without appearances and shows comments only in its viewer; draw both into the PDF."""
+    titles = {key: list(values) for key, values in (titles or {}).items()}
     writer = PdfWriter(clone_from=PdfReader(io.BytesIO(content)))
-    rows = []
+    rotated_rows = []
+    changed = False
+    number = 0
     for page_number, page in enumerate(writer.pages, start=1):
-        items = []
+        entries: dict[Any, dict[str, Any]] = {}
         for reference in page["/Annots"] if "/Annots" in page else []:
             annot = reference.get_object()
             if annot.get("/Subtype") == "/Link":
@@ -393,23 +447,41 @@ def make_annotations_visible(content: bytes, title: str) -> bytes:
             if "/AP" not in annot:
                 add_appearance(writer, annot)
             rect = [float(value) for value in annot["/Rect"]]
-            items.append({
-                "kind": str(annot.get("/Subtype", "")).lstrip("/"),
+            parent = annot.raw_get("/IRT") if "/IRT" in annot else None
+            entries[getattr(reference, "idnum", id(annot))] = {
                 "author": str(annot["/T"]) if "/T" in annot else "",
-                "date": pdf_date(annot["/M"] if "/M" in annot else ""),
                 "comment": (str(annot["/Contents"]) if "/Contents" in annot else "").replace("\r", "\n").strip(),
                 "right": max(rect[0], rect[2]),
                 "top": max(rect[1], rect[3]),
-            })
-        items.sort(key=lambda item: -item["top"])
-        for item in items:
-            item["number"] = len(rows) + 1
-            rows.append([str(item["number"]), str(page_number), item["kind"], item["author"], item["date"], item["comment"]])
-        if items and not page.rotation:
-            add_comment_margin(page, items)
-    if not rows:
+                "parent": getattr(parent, "idnum", None),
+                "replies": [],
+                "title": "",
+            }
+        notes = []
+        for entry in entries.values():
+            if entry["parent"] in entries:
+                entries[entry["parent"]]["replies"].append(entry)
+            else:
+                notes.append(entry)
+        notes.sort(key=lambda entry: -entry["top"])
+        for note in notes:
+            number += 1
+            note["number"] = number
+            candidates = titles.get((page_number, normalized(note["comment"])))
+            note["title"] = candidates.pop(0) if candidates else ""
+        if not notes:
+            continue
+        changed = True
+        if page.rotation:
+            for note in notes:
+                for entry in [note, *note["replies"]]:
+                    rotated_rows.append([str(note["number"]), str(page_number), note["title"], entry["author"], entry["comment"]])
+        else:
+            add_comment_margin(page, notes)
+    if not changed:
         return content
-    writer.append(PdfReader(io.BytesIO(annotation_summary_pdf(rows, title))))
+    if rotated_rows:
+        writer.append(PdfReader(io.BytesIO(annotation_summary_pdf(rotated_rows, title))))
     output = io.BytesIO()
     writer.write(output)
     return output.getvalue()
